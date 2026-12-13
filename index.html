@@ -56,7 +56,7 @@ details{margin-top:18px;color:var(--mute);font-size:14px}
 <section class="card">
   <p class="sub">Today's word</p>
   <div class="word" id="word">…</div>
-  <p class="sub">Say it backwards. We flip your recording and score how close it sounds.</p>
+  <p class="sub">Say it backwards in a quiet spot. We flip your recording and score how close it sounds.</p>
 
   <div class="deck">
     <canvas id="wave"></canvas>
@@ -213,13 +213,41 @@ const toScore = nll => Math.max(1, Math.min(1000, Math.round(1 + 999 / (1 + Math
 // ---------- audio helpers ----------
 let ctx;
 const actx = () => ctx || (ctx = new AudioContext({sampleRate: SR}));
-async function decode(blob) {
+async function decodeRaw(blob) {
   const buf = await actx().decodeAudioData(await blob.arrayBuffer());
-  let x = buf.getChannelData(0).slice();
+  return buf.getChannelData(0).slice();
+}
+function peakNormalize(x) {
   let peak = 0; for (const v of x) peak = Math.max(peak, Math.abs(v));
   if (peak > 0) for (let i = 0; i < x.length; i++) x[i] /= peak;
   return x;
 }
+async function decode(blob) { return peakNormalize(await decodeRaw(blob)); }
+
+// Recording check, before any score. Estimated SNR = loud (speech) frames vs quiet (room) frames.
+// Calibrated on simulated takes: a quiet room reads 40-70 dB; a fan loud enough to inflate scores
+// reads under ~24 dB. A rejected take does not use up a try.
+const MIN_SNR_DB = 24, MIN_PEAK = 0.02, MIN_VOICED_S = 0.2;
+function checkTake(x) {
+  const f = 320, n = Math.floor(x.length / f);
+  if (n < 10) return { ok: false, msg: "That was too short. Hold record, say the word backwards, then stop." };
+  const rms = new Float64Array(n);
+  let peak = 0;
+  for (let i = 0; i < n; i++) {
+    let s = 0;
+    for (let k = i * f; k < (i + 1) * f; k++) { s += x[k] * x[k]; peak = Math.max(peak, Math.abs(x[k])); }
+    rms[i] = Math.sqrt(s / f + 1e-12);
+  }
+  const sorted = Array.from(rms).sort((a, b) => a - b);
+  const floor = sorted[Math.floor(0.10 * (n - 1))], speech = sorted[Math.floor(0.95 * (n - 1))];
+  const snr = 20 * Math.log10(speech / floor);
+  let voiced = 0;
+  for (const r of rms) if (r > Math.max(floor * 3.16, speech * 0.1)) voiced += 0.02;
+  if (peak < MIN_PEAK || voiced < MIN_VOICED_S) return { ok: false, snr, msg: "I couldn't hear you. Move closer to the mic and try again. This try doesn't count." };
+  if (snr < MIN_SNR_DB) return { ok: false, snr, msg: `Too much background noise (${snr.toFixed(0)} dB clear of the room; need ${MIN_SNR_DB}). Find a quieter spot. This try doesn't count.` };
+  return { ok: true, snr };
+}
+
 function play(samples) {
   const b = actx().createBuffer(1, samples.length, SR); b.copyToChannel(samples, 0);
   const s = actx().createBufferSource(); s.buffer = b; s.connect(actx().destination); s.start();
@@ -227,6 +255,10 @@ function play(samples) {
 let lastRaw = null, lastFlip = null;
 
 async function scoreSamples(raw) {
+  const q = checkTake(raw);
+  window.__lastCheck = q;
+  if (!q.ok) { $("status").textContent = q.msg; return null; }
+  raw = peakNormalize(raw);
   $("status").textContent = "Scoring…";
   const flipped = raw.slice().reverse();
   const pad = new Float32Array(Math.round(0.3 * SR));
@@ -283,7 +315,7 @@ $("rec").onclick = async () => {
     rec.onstop = async () => {
       stream.getTracks().forEach(t => t.stop());
       $("rec").classList.remove("on"); $("rec").textContent = "● Record";
-      try { await scoreSamples(await decode(new Blob(chunks, {type: rec.mimeType}))); }
+      try { await scoreSamples(await decodeRaw(new Blob(chunks, {type: rec.mimeType}))); }
       catch (e) { $("status").textContent = "Couldn't score that: " + e.message; }
     };
     rec.start(); $("rec").classList.add("on"); $("rec").textContent = "■ Stop";
@@ -292,7 +324,7 @@ $("rec").onclick = async () => {
 };
 $("upload").onchange = async e => {
   const f = e.target.files[0]; if (!f) return;
-  try { await scoreSamples(await decode(f)); } catch (err) { $("status").textContent = "Couldn't read that file: " + err.message; }
+  try { await scoreSamples(await decodeRaw(f)); } catch (err) { $("status").textContent = "Couldn't read that file: " + err.message; }
   e.target.value = "";
 };
 $("playRaw").onclick = () => lastRaw && play(lastRaw);
@@ -308,7 +340,7 @@ $("share").onclick = async () => {
   catch { $("status").textContent = txt; }
 };
 setWord(idx);
-window.__scoreFile = async (b64) => { const bin = Uint8Array.from(atob(b64), c => c.charCodeAt(0)); return scoreSamples(await decode(new Blob([bin]))); };
+window.__scoreFile = async (b64) => { const bin = Uint8Array.from(atob(b64), c => c.charCodeAt(0)); return scoreSamples(await decodeRaw(new Blob([bin]))); };
 </script>
 </body>
 </html>
